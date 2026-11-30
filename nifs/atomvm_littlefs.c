@@ -84,7 +84,9 @@ static term make_atom(GlobalContext *glb, const char *name)
     }
     buf[0] = (char) len;
     memcpy(buf + 1, name, len);
-    return globalcontext_make_atom(glb, (AtomString) buf);
+    // copie : la table des atomes garde le pointeur d'un nouvel atome, et buf est sur la pile
+    int index = globalcontext_insert_atom_maybe_copy(glb, (AtomString) buf, 1);
+    return term_from_atom_index(index);
 }
 
 static const char *errno_name(int err)
