@@ -26,7 +26,8 @@ are `{error, Atom}` with a POSIX-like reason (`enoent`, `eexist`, `enotdir`, `ei
 | Function | Result |
 |---|---|
 | `littlefs:mount(PartitionLabel, Path)` | `{ok, Ref}`: mounts the partition, **formatting it if it cannot be mounted** (first use). The file system is unmounted when `Ref` is garbage collected: keep it in a long-lived process. Errors: `partition_not_found`, `already_mounted`, `enomem`, `mount_failed`. |
-| `littlefs:umount(Ref)` | `ok`, or `{error, not_mounted}` |
+| `littlefs:mount_ram(Path, SizeBytes)` | `{ok, Ref}`: an empty LittleFS **in RAM** (PSRAM), see [RAM file system](#ram-file-system) |
+| `littlefs:umount(Ref)` | `ok`, or `{error, not_mounted}` (a RAM file system also frees its memory) |
 | `littlefs:format(PartitionLabel)` | `ok`: erases and recreates the file system (mounted or not) |
 | `littlefs:info(Ref)` | `{ok, #{total => Bytes, used => Bytes}}` |
 | `littlefs:read_file(Path)` | `{ok, Binary}` |
@@ -51,6 +52,47 @@ ok = littlefs:write_file("/data/settings.bin", term_to_binary(#{speed => 20})),
 :ok = :littlefs.write_file("/data/hello.txt", "hello")
 {:ok, [{"hello.txt", :file, 5}]} = :littlefs.list_dir("/data")
 ```
+
+## RAM file system
+
+`littlefs:mount_ram(Path, SizeBytes)` formats and mounts a LittleFS file system held in a RAM buffer, and
+registers it in the ESP-IDF VFS on `Path`: `read_file/1`, `write_file/2` (still atomic), `list_dir/1`,
+`mkdir/1`, `delete/1`, `rename/2`, `info/1`, `umount/1` and AtomVM's `atomvm:posix_*` work on it exactly
+as on a partition.
+
+```erlang
+{ok, Ram} = littlefs:mount_ram("/ram", 1024 * 1024),
+ok = littlefs:write_file("/ram/capture.bin", Bin),
+{ok, #{total := 1048576, used := Used}} = littlefs:info(Ram).
+```
+
+Use cases: scratch files that should not wear the flash (uploads being processed, captures, caches,
+generated pages), files exchanged with code that only knows paths (`atomvm:posix_*`), tests of file
+handling without touching `/data`. Reads and writes are `memcpy` (no flash erase or
+program), so they are much faster than on a partition.
+
+Limits:
+
+- **The content is lost at reset** (and when `Ref` is garbage collected or unmounted: the memory is
+  freed).
+- The whole size is allocated at mount, from the **PSRAM** (`heap_caps_malloc(MALLOC_CAP_SPIRAM)`); on a
+  board without PSRAM, from the internal RAM, with a warning in the log. It is taken from the memory
+  available to AtomVM's heap (with `CONFIG_SPIRAM_USE_MALLOC`).
+- `SizeBytes`: 32 KiB to 4 MiB (`badarg` otherwise), rounded down to a multiple of 512 (the block size).
+  LittleFS needs a few blocks for its metadata: an empty 1 MiB file system reports `used` = 1024.
+- `Path`: `"/name"`, at most 15 characters (`ESP_VFS_PATH_MAX`), no trailing slash (`badarg`
+  otherwise). `{error, already_mounted}` if something already answers on `Path` (another mount, or a
+  directory of a mounted file system).
+- Up to 4 RAM file systems at a time (`{error, too_many_mounts}`), each using one of the
+  `CONFIG_VFS_MAX_COUNT` VFS slots; at most 8 files open at a time on each.
+- Not available: `seekdir`/`telldir`, file times, `fcntl`.
+
+How it works: joltwallet/littlefs 1.22.3 only mounts flash partitions (and SD cards) on ESP-IDF 5.x; its
+block device support (`esp_blockdev`) needs ESP-IDF 6. So `nifs/ram_fs.c` runs the LittleFS core
+(`lfs_*`, compiled by joltwallet/littlefs) on the buffer with trivial `read`/`prog`/`erase`/`sync`
+callbacks (block size 512, no wear levelling), and registers its own small VFS driver (`open`, `read`,
+`write`, `close`, `lseek`, `fstat`, `fsync`, `ftruncate`, `stat`, `unlink`, `rename`, `opendir`,
+`readdir`, `closedir`, `mkdir`, `rmdir`) that relays to `lfs_*` under one mutex.
 
 ## Building AtomVM with the component
 
