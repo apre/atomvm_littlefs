@@ -23,6 +23,9 @@
  * NIFs are ordinary VFS paths (for instance "/data/conf.bin"), and AtomVM's own `atomvm:posix_*`
  * functions work on the same files.
  *
+ * littlefs:mount_ram/2 mounts a LittleFS on a RAM disk instead (ram_fs.c), with the same paths and
+ * the same file functions.
+ *
  * All the functions below run on the calling scheduler and block it while the flash is accessed.
  */
 
@@ -55,6 +58,8 @@
 
 #include "esp32_sys.h"
 
+#include "ram_fs.h"
+
 #define TAG "atomvm_littlefs"
 
 // Suffix of the temporary file used by write_file/2 (same directory as the target, then rename/2).
@@ -66,6 +71,8 @@ struct LittleFSMount
     char *label;
     char *base_path;
     bool mounted;
+    bool is_ram; // mount_ram/2
+    struct RamFs *ram; // RAM file system while mounted, else NULL (its slot may be reused)
 };
 
 static ErlNifResourceType *mount_resource_type;
@@ -206,6 +213,17 @@ static void mount_dtor(ErlNifEnv *caller_env, void *obj)
     UNUSED(caller_env);
     struct LittleFSMount *m = (struct LittleFSMount *) obj;
 
+    if (m->is_ram) {
+        pthread_mutex_lock(&mount_lock);
+        if (m->ram != NULL) {
+            ram_fs_unmount(m->ram);
+            m->ram = NULL;
+        }
+        pthread_mutex_unlock(&mount_lock);
+        free(m->base_path);
+        return;
+    }
+
     pthread_mutex_lock(&mount_lock);
     if (m->mounted) {
         esp_err_t err = esp_vfs_littlefs_unregister(m->label);
@@ -248,6 +266,8 @@ static term nif_mount(Context *ctx, int argc, term argv[])
     m->label = label;
     m->base_path = path;
     m->mounted = false;
+    m->is_ram = false;
+    m->ram = NULL;
 
     esp_vfs_littlefs_conf_t conf = {
         .base_path = path,
@@ -278,6 +298,66 @@ static term nif_mount(Context *ctx, int argc, term argv[])
     return result;
 }
 
+// littlefs:mount_ram(Path, SizeBytes) -> {ok, Ref} | {error, Reason}
+static term nif_mount_ram(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    if (!term_is_integer(argv[1])) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    avm_int_t size = term_to_int(argv[1]);
+    if (size < RAM_FS_MIN_SIZE || size > RAM_FS_MAX_SIZE) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    STRING_ARG(path, argv[0]);
+    // VFS prefix: "/name", at most ESP_VFS_PATH_MAX (15) characters, no trailing slash
+    size_t plen = strlen(path);
+    if (plen < 2 || plen > 15 || path[0] != '/' || path[plen - 1] == '/') {
+        free(path);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
+    struct LittleFSMount *m = enif_alloc_resource(mount_resource_type, sizeof(struct LittleFSMount));
+    if (IS_NULL_PTR(m)) {
+        free(path);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    m->label = NULL;
+    m->base_path = path;
+    m->mounted = false;
+    m->is_ram = true;
+    m->ram = NULL;
+
+    struct RamFs *fs = NULL;
+    RamFsResult res = ram_fs_mount(path, (size_t) size, &fs);
+    if (res != RamFsOk) {
+        enif_release_resource(m); // destructor frees the path
+        switch (res) {
+            case RamFsAlreadyMounted:
+                return error_tuple(ctx, "already_mounted");
+            case RamFsTooManyMounts:
+                return error_tuple(ctx, "too_many_mounts");
+            case RamFsNoMem:
+                return error_tuple(ctx, "enomem");
+            default:
+                return error_tuple(ctx, "mount_failed");
+        }
+    }
+    m->ram = fs; // not shared yet: no lock needed
+    m->mounted = true;
+
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + TERM_BOXED_RESOURCE_SIZE) != MEMORY_GC_OK)) {
+        enif_release_resource(m); // unmounts and frees the RAM disk
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term ref = enif_make_resource(erl_nif_env_from_context(ctx), m);
+    enif_release_resource(m);
+    term result = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(result, 0, OK_ATOM);
+    term_put_tuple_element(result, 1, ref);
+    return result;
+}
+
 // littlefs:umount(Ref) -> ok | {error, not_mounted | Reason}
 static term nif_umount(Context *ctx, int argc, term argv[])
 {
@@ -285,6 +365,17 @@ static term nif_umount(Context *ctx, int argc, term argv[])
     struct LittleFSMount *m = mount_arg(ctx, argv[0]);
     if (IS_NULL_PTR(m)) {
         RAISE_ERROR(BADARG_ATOM);
+    }
+    if (m->is_ram) {
+        pthread_mutex_lock(&mount_lock);
+        bool was_mounted = m->ram != NULL;
+        if (was_mounted) {
+            ram_fs_unmount(m->ram);
+            m->ram = NULL;
+            m->mounted = false;
+        }
+        pthread_mutex_unlock(&mount_lock);
+        return was_mounted ? OK_ATOM : error_tuple(ctx, "not_mounted");
     }
     pthread_mutex_lock(&mount_lock);
     esp_err_t err = ESP_ERR_INVALID_STATE;
@@ -327,9 +418,16 @@ static term nif_info(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     size_t total = 0, used = 0;
+    bool mounted;
+    esp_err_t err;
     pthread_mutex_lock(&mount_lock);
-    bool mounted = m->mounted;
-    esp_err_t err = mounted ? esp_littlefs_info(m->label, &total, &used) : ESP_ERR_INVALID_STATE;
+    if (m->is_ram) {
+        mounted = m->ram != NULL && ram_fs_info(m->ram, &total, &used);
+        err = ESP_OK;
+    } else {
+        mounted = m->mounted;
+        err = mounted ? esp_littlefs_info(m->label, &total, &used) : ESP_ERR_INVALID_STATE;
+    }
     pthread_mutex_unlock(&mount_lock);
     if (!mounted) {
         return error_tuple(ctx, "not_mounted");
@@ -698,6 +796,7 @@ static void littlefs_nif_init(GlobalContext *global)
     };
 
 DEFINE_NIF(nif_mount)
+DEFINE_NIF(nif_mount_ram)
 DEFINE_NIF(nif_umount)
 DEFINE_NIF(nif_format)
 DEFINE_NIF(nif_info)
@@ -714,6 +813,7 @@ static const struct
     const struct Nif *nif;
 } nif_table[] = {
     { "littlefs:mount/2", &nif_mount_def },
+    { "littlefs:mount_ram/2", &nif_mount_ram_def },
     { "littlefs:umount/1", &nif_umount_def },
     { "littlefs:format/1", &nif_format_def },
     { "littlefs:info/1", &nif_info_def },

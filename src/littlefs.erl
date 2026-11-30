@@ -36,6 +36,7 @@
 
 -export([
     mount/2,
+    mount_ram/2,
     umount/1,
     format/1,
     info/1,
@@ -67,7 +68,27 @@
 mount(_PartitionLabel, _Path) ->
     erlang:nif_error(undefined).
 
-%% @doc Unmounts the file system now. `{error, not_mounted}' if it already is.
+%% @doc Mounts an empty LittleFS file system held in RAM on `Path' (for
+%% instance `"/ram"'), and registers it in the VFS like a partition: the file
+%% functions of this module and `atomvm:posix_*' work on it.
+%%
+%% `SizeBytes' (32 KiB to 4 MiB, rounded down to a multiple of 512) are taken
+%% from the PSRAM, or from the internal RAM, with a warning in the log, if there
+%% is no PSRAM. The content is lost at reset. `Path' is `"/name"', at most 15
+%% characters, without a trailing slash.
+%%
+%% Keep the returned reference: when it is garbage collected (or on `umount/1'),
+%% the file system is unmounted and its memory freed. Up to 4 RAM file systems.
+%%
+%% Errors: `already_mounted' (something already answers on `Path'),
+%% `too_many_mounts', `enomem', `mount_failed'; `badarg' for an invalid size or
+%% path.
+-spec mount_ram(Path :: path(), SizeBytes :: pos_integer()) ->
+    {ok, mount_ref()} | {error, atom()}.
+mount_ram(_Path, _SizeBytes) ->
+    erlang:nif_error(undefined).
+
+%% @doc Unmounts the file system now (a RAM one also frees its memory). `{error, not_mounted}' if it already is.
 -spec umount(mount_ref()) -> ok | {error, atom()}.
 umount(_Ref) ->
     erlang:nif_error(undefined).
