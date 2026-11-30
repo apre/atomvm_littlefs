@@ -1,0 +1,7 @@
+## SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+version: "0.1.0"
+description: "LittleFS for AtomVM on ESP32 (NIFs of the littlefs Erlang module)"
+license: "Apache-2.0 OR LGPL-2.1-or-later"
+dependencies:
+  idf: ">=5.0"
+  joltwallet/littlefs: "==1.22.3"
