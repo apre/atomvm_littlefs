@@ -94,4 +94,17 @@ On first boot the log shows `mount failed, (-84). formatting...` once, then the 
 
 ## License
 
-Apache-2.0 OR LGPL-2.1-or-later, like AtomVM.
+Apache-2.0 OR LGPL-2.1-or-later, like AtomVM: see [LICENSE](LICENSE) and [`LICENSES/`](LICENSES/).
+
+## Development
+
+[`just`](https://github.com/casey/just) recipes (`just --list`):
+
+| Recipe | What it does |
+|---|---|
+| `just check` | compiles `src/*.erl` with `erlc` (syntax and warnings, OTP 27) |
+| `just fmt-check` | checks the C code with `clang-format`, if installed |
+| `ATOMVM_DIR=<AtomVM checkout> IDF_PATH=<ESP-IDF v5.4> just atomvm-image` | builds the AtomVM ESP32 firmware with this component (`EXTRA_COMPONENT_DIRS`), out of tree in `build/` |
+| `just clean` | removes `build/` |
+
+The component cannot be built alone: it is an ESP-IDF component of the AtomVM ESP32 project.

@@ -1,0 +1,11 @@
+# ESP-IDF / component manager
+build/
+managed_components/
+dependencies.lock
+sdkconfig
+sdkconfig.old
+# Erlang
+_build/
+*.beam
+# misc
+.DS_Store
